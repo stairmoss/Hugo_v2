@@ -6,7 +6,8 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 
 from hugo.events.bus import AsyncEventBus
 from hugo.events.models import EventType, normalize_event
@@ -33,6 +34,8 @@ _SENS_RE = re.compile(
     r"^SENS:(?:DIST:(\d+(?:\.\d+)?),)?TEMP:(-?\d+(?:\.\d+)?),HUM:(\d+(?:\.\d+)?)$", re.I
 )
 _POSE_RE = re.compile(r"^POSE:([A-Za-z0-9_]+)$", re.I)
+_CSV_ECG_RE = re.compile(r"^(\d+),([01]),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?),(\d+)$")
+_CSV_3_RE = re.compile(r"^(\d+),(-?\d+(?:\.\d+)?),(\d+)$")
 
 
 def format_state_command(state_or_eye: str) -> str:
@@ -77,6 +80,24 @@ def parse_arduino_line(raw_line: str) -> dict[str, Any] | None:
     if m := _POSE_RE.match(cleaned):
         return {"event": "POSE_STATUS", "pose": m.group(1).upper()}
 
+    if m := _CSV_ECG_RE.match(cleaned):
+        return {
+            "event": "SENSOR_TELEMETRY",
+            "ecg_raw": float(m.group(1)),
+            "ecg_leads_off": m.group(2) == "1",
+            "temp_c": float(m.group(3)),
+            "humidity_pct": float(m.group(4)),
+            "mq135_raw": float(m.group(5)),
+        }
+
+    if m := _CSV_3_RE.match(cleaned):
+        return {
+            "event": "SENSOR_TELEMETRY",
+            "ecg_raw": float(m.group(1)),
+            "temp_c": float(m.group(2)),
+            "mq135_raw": float(m.group(3)),
+        }
+
     if cleaned == "EVT:MEGA_READY":
         return {"event": "MEGA_READY"}
 
@@ -103,6 +124,7 @@ class ArduinoSerialBridge:
         baud: int = 115200,
         mock: bool = False,
         proximity_threshold_cm: float = 80.0,
+        on_telemetry_sample: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._bus = bus
         self._sensor_loop = sensor_loop
@@ -110,12 +132,15 @@ class ArduinoSerialBridge:
         self._baud = baud
         self._mock = mock
         self._proximity_threshold_cm = proximity_threshold_cm
+        self._on_telemetry_sample = on_telemetry_sample
         self._serial_conn: Any = None
         self._running = False
         self._read_task: asyncio.Task[None] | None = None
         self._sent_commands: list[str] = []
         self._recent_rx: list[str] = []
         self._latest_pose: str = "REST"
+        self._last_telemetry_publish: float = 0.0
+        self._last_leads_off: bool | None = None
 
     @property
     def sent_commands(self) -> list[str]:
@@ -153,10 +178,34 @@ class ArduinoSerialBridge:
 
         try:
             import serial  # type: ignore
+            from serial.tools import list_ports  # type: ignore
 
-            self._serial_conn = serial.Serial(self._port, self._baud, timeout=0.05)
+            port_to_open = self._port
+            if port_to_open.lower() == "auto":
+                for p in list_ports.comports():
+                    desc = (p.description or "").lower()
+                    if any(k in desc for k in ("arduino", "ch340", "cp210", "usb serial")):
+                        port_to_open = p.device
+                        break
+
+            try:
+                self._serial_conn = serial.Serial(port_to_open, self._baud, timeout=0.05)
+            except Exception:
+                fallback_port = None
+                for p in list_ports.comports():
+                    desc = (p.description or "").lower()
+                    if any(k in desc for k in ("arduino", "ch340", "cp210", "usb serial")):
+                        fallback_port = p.device
+                        break
+                if fallback_port and fallback_port != port_to_open:
+                    self._serial_conn = serial.Serial(fallback_port, self._baud, timeout=0.05)
+                    port_to_open = fallback_port
+                else:
+                    raise
+
+            self._port = port_to_open
             self._read_task = asyncio.create_task(self._read_loop(), name="arduino-serial-read")
-            logger.info("Connected to Arduino Mega on %s @ %d baud", self._port, self._baud)
+            logger.info("Connected to Arduino on %s @ %d baud", self._port, self._baud)
         except Exception as exc:
             logger.warning(
                 "Could not open serial port %s (%s); falling back to mock mode.",
@@ -189,6 +238,41 @@ class ArduinoSerialBridge:
         self._mock = False
         await self.start()
         return self.serial_status
+
+    async def _recover_serial_connection(self, cause: Exception) -> None:
+        """Drop a failed Windows/USB handle and retry without flooding logs."""
+        stale_conn = self._serial_conn
+        self._serial_conn = None
+        if stale_conn is not None:
+            try:
+                await asyncio.to_thread(stale_conn.close)
+            except Exception:
+                pass
+
+        delay = 0.5
+        while self._running:
+            try:
+                await asyncio.sleep(delay)
+                if not self._running:
+                    return
+
+                import serial  # type: ignore
+
+                self._serial_conn = serial.Serial(self._port, self._baud, timeout=0.05)
+                logger.info("Reconnected to Arduino on %s @ %d baud", self._port, self._baud)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._serial_conn = None
+                logger.warning(
+                    "Arduino serial reconnect failed on %s (%s; original read error: %s); retrying in %.1fs",
+                    self._port,
+                    exc,
+                    cause,
+                    delay,
+                )
+                delay = min(delay * 2, 10.0)
 
     async def _write_line(self, line: str) -> None:
         self._sent_commands.append(line.strip())
@@ -267,8 +351,31 @@ class ArduinoSerialBridge:
                 temp_c=data.get("temp_c", prev.temp_c),
                 humidity_pct=data.get("humidity_pct", prev.humidity_pct),
                 heart_rate_bpm=data.get("heart_rate_bpm", prev.heart_rate_bpm),
+                ecg_raw=data.get("ecg_raw", prev.ecg_raw),
+                ecg_leads_off=data.get("ecg_leads_off", prev.ecg_leads_off),
+                emg_raw=data.get("emg_raw", prev.emg_raw),
+                mq135_raw=data.get("mq135_raw", prev.mq135_raw),
             )
             self._sensor_loop.update_reading(reading)
+            if self._on_telemetry_sample is not None:
+                try:
+                    self._on_telemetry_sample(data)
+                except Exception:
+                    pass
+            now = time.monotonic()
+            leads_off_changed = (
+                reading.ecg_leads_off is not None
+                and reading.ecg_leads_off != self._last_leads_off
+            )
+            if leads_off_changed or (now - self._last_telemetry_publish >= 2.0):
+                self._last_leads_off = reading.ecg_leads_off
+                self._last_telemetry_publish = now
+                ev = normalize_event(
+                    EventType.SCHEDULED_TICK,
+                    source="arduino_serial",
+                    payload={"reading": reading.to_dict()},
+                )
+                await self._bus.publish(ev)
         elif event_name == "POSE_STATUS":
             self._latest_pose = str(data.get("pose", "REST"))
 
@@ -284,6 +391,12 @@ class ArduinoSerialBridge:
                     await asyncio.sleep(0.02)
             except asyncio.CancelledError:
                 break
-            except Exception:
-                logger.exception("Error reading from Arduino Mega serial port")
-                await asyncio.sleep(0.2)
+            except Exception as exc:
+                if not self._running:
+                    break
+                logger.warning(
+                    "Arduino serial read failed on %s; reconnecting: %s",
+                    self._port,
+                    exc,
+                )
+                await self._recover_serial_connection(exc)

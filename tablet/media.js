@@ -17,10 +17,12 @@
   let micMeterRaf = null;
   let lipsyncTimers = [];
   let currentAudio = null;
+  let currentUtterance = null;
   let currentAudioUrl = null;
   let currentOnFinished = null;
   let audioQueue = [];
   let streamEnded = true;
+  let activeSpeechId = null;
   let messageHandler = null;
   let audioBlockedHandler = null;
 
@@ -38,6 +40,9 @@
       }
       if (fromGesture || audioCtx.state === "running") {
         audioUnlocked = true;
+      }
+      if (fromGesture && currentAudio && currentAudio.paused) {
+        currentAudio.play().catch(() => {});
       }
     } catch (err) {
       // Ignore if AudioContext is unavailable
@@ -153,6 +158,8 @@
   // --- 100% Offline Speech Recognition (Web Audio VAD -> 16kHz WAV -> faster-whisper) ---
   let shouldListen = false;
   let isSpeaking = false;
+  let isAwaitingReply = false;
+  let awaitingReplyTimer = null;
   let vadProcessor = null;
   let vadSource = null;
   let vadZeroGain = null;
@@ -165,6 +172,7 @@
     onInterim: null,
     onFinal: null,
     onStatusChange: null,
+    onHearing: null,
   };
 
   function notifyListenStatus(active, errorMsg) {
@@ -234,19 +242,39 @@
     return btoa(bin);
   }
 
+  function setAwaitingReply(flag) {
+    isAwaitingReply = Boolean(flag);
+    if (awaitingReplyTimer) {
+      clearTimeout(awaitingReplyTimer);
+      awaitingReplyTimer = null;
+    }
+    if (isAwaitingReply) {
+      vadRecording = false;
+      vadChunks = [];
+      vadPreRoll = [];
+      awaitingReplyTimer = setTimeout(() => {
+        isAwaitingReply = false;
+        awaitingReplyTimer = null;
+      }, 25000);
+    }
+  }
+
   function flushVadUtterance() {
     if (!vadRecording) return;
     vadRecording = false;
     const durationMs = performance.now() - vadSpeechStartMs;
     const chunks = vadChunks;
     vadChunks = [];
-    if (durationMs < 240 || chunks.length === 0) {
+    if (durationMs < 300 || chunks.length === 0) {
+      if (listenCallbacks.onHearing) listenCallbacks.onHearing(false);
       if (listenCallbacks.onInterim) listenCallbacks.onInterim("");
       return;
     }
+    if (listenCallbacks.onHearing) listenCallbacks.onHearing(false);
     if (listenCallbacks.onInterim) listenCallbacks.onInterim("Transcribing…");
     const rate = audioCtx ? audioCtx.sampleRate : 48000;
     const wavB64 = encodeWav16k(chunks, rate);
+    setAwaitingReply(true);
     sendJson({ type: "user_audio", audio_wav_b64: wavB64 });
   }
 
@@ -262,7 +290,7 @@
 
     const maxPreRollChunks = 6; // ~250ms pre-roll
     vadProcessor.onaudioprocess = (evt) => {
-      if (!shouldListen || isSpeaking) {
+      if (!shouldListen || isSpeaking || isAwaitingReply) {
         vadRecording = false;
         vadChunks = [];
         return;
@@ -289,6 +317,7 @@
           vadLastVoiceMs = now;
           vadChunks = vadPreRoll.slice();
           vadPreRoll = [];
+          if (listenCallbacks.onHearing) listenCallbacks.onHearing(true);
           if (listenCallbacks.onInterim) listenCallbacks.onInterim("Listening…");
         }
       } else {
@@ -296,7 +325,7 @@
         if (rms > 0.012) {
           vadLastVoiceMs = now;
         }
-        if (now - vadLastVoiceMs > 650 || now - vadSpeechStartMs > 12000) {
+        if (now - vadLastVoiceMs > 700 || now - vadSpeechStartMs > 12000) {
           flushVadUtterance();
         }
       }
@@ -347,6 +376,7 @@
   }
 
   function pauseRecognitionForSpeech() {
+    setAwaitingReply(false);
     isSpeaking = true;
     vadRecording = false;
     vadChunks = [];
@@ -355,8 +385,12 @@
 
   function resumeRecognitionAfterSpeech() {
     setTimeout(() => {
+      vadRecording = false;
+      vadChunks = [];
+      vadPreRoll = [];
       isSpeaking = false;
-    }, 280);
+      setAwaitingReply(false);
+    }, 250);
   }
 
   function clearLipSyncTimers() {
@@ -369,6 +403,7 @@
     clearLipSyncTimers();
     audioQueue = [];
     streamEnded = true;
+    activeSpeechId = null;
     if (currentAudio) {
       try {
         currentAudio.pause();
@@ -377,6 +412,10 @@
         // Ignore
       }
       currentAudio = null;
+    }
+    if (currentUtterance) {
+      currentUtterance = null;
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
     }
     if (currentAudioUrl) {
       URL.revokeObjectURL(currentAudioUrl);
@@ -389,9 +428,9 @@
   }
 
   function _playNextQueuedChunk() {
-    if (currentAudio || audioQueue.length === 0) return;
+    if (currentAudio || currentUtterance || audioQueue.length === 0) return;
     const item = audioQueue.shift();
-    if (!item || !item.wavB64) {
+    if (!item || (!item.wavB64 && !item.text)) {
       if (item && item.isFinal) {
         const cb = currentOnFinished;
         currentOnFinished = null;
@@ -400,6 +439,46 @@
       } else {
         _playNextQueuedChunk();
       }
+      return;
+    }
+
+    if (item.text) {
+      if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+        if (item.isFinal) {
+          const cb = currentOnFinished;
+          currentOnFinished = null;
+          resumeRecognitionAfterSpeech();
+          if (cb) cb();
+        }
+        return;
+      }
+      clearLipSyncTimers();
+      if (Array.isArray(item.lipsyncFrames)) {
+        item.lipsyncFrames.forEach((frame) => {
+          const id = setTimeout(() => {
+            if (window.HugoOrb) window.HugoOrb.setVocalAmplitude(frame.amp);
+          }, frame.t || 0);
+          lipsyncTimers.push(id);
+        });
+      }
+      const utterance = new SpeechSynthesisUtterance(item.text);
+      currentUtterance = utterance;
+      const finishText = () => {
+        if (currentUtterance !== utterance) return;
+        currentUtterance = null;
+        clearLipSyncTimers();
+        if (audioQueue.length > 0) {
+          _playNextQueuedChunk();
+        } else if (item.isFinal || streamEnded) {
+          const cb = currentOnFinished;
+          currentOnFinished = null;
+          resumeRecognitionAfterSpeech();
+          if (cb) cb();
+        }
+      };
+      utterance.onend = finishText;
+      utterance.onerror = finishText;
+      window.speechSynthesis.speak(utterance);
       return;
     }
 
@@ -422,7 +501,10 @@
       });
     }
 
+    let chunkFinished = false;
     const finishChunk = () => {
+      if (chunkFinished) return;
+      chunkFinished = true;
       clearLipSyncTimers();
       if (currentAudioUrl === url) {
         URL.revokeObjectURL(url);
@@ -444,19 +526,26 @@
     audio.addEventListener("ended", finishChunk);
     audio.play().catch((err) => {
       console.warn("Audio autoplay blocked until user gesture:", err);
-      if (audioBlockedHandler && (err.name === "NotAllowedError" || !audioUnlocked)) {
+      const blocked = err.name === "NotAllowedError" || !audioUnlocked;
+      if (audioBlockedHandler && blocked) {
         audioBlockedHandler();
       }
-      finishChunk();
+      // Keep blocked audio pending so a user gesture can retry this sentence.
+      if (!blocked) finishChunk();
     });
   }
 
-  function playSpeechAudio(wavB64, lipsyncFrames, onFinished, isFinalChunk = true) {
+  function playSpeechAudio(wavB64, lipsyncFrames, onFinished, isFinalChunk = true, speechId = null) {
     clearLipSyncTimers();
     audioQueue = [];
+    activeSpeechId = speechId;
     if (currentAudio) {
       try { currentAudio.pause(); } catch (err) {}
       currentAudio = null;
+    }
+    if (currentUtterance) {
+      currentUtterance = null;
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
     }
     if (currentAudioUrl) {
       URL.revokeObjectURL(currentAudioUrl);
@@ -475,7 +564,10 @@
     _playNextQueuedChunk();
   }
 
-  function enqueueSpeechChunk(wavB64, lipsyncFrames, isFinalChunk, onFinished) {
+  function enqueueSpeechChunk(wavB64, lipsyncFrames, isFinalChunk, onFinished, speechId = null) {
+    if (speechId != null && speechId !== activeSpeechId) {
+      return;
+    }
     if (muted) {
       if (isFinalChunk && onFinished) onFinished();
       return;
@@ -483,6 +575,47 @@
     if (onFinished) currentOnFinished = onFinished;
     if (isFinalChunk) streamEnded = true;
     audioQueue.push({ wavB64, lipsyncFrames, isFinal: Boolean(isFinalChunk) });
+    _playNextQueuedChunk();
+  }
+
+  function playSpeechText(text, lipsyncFrames, onFinished, isFinalChunk = true, speechId = null) {
+    clearLipSyncTimers();
+    audioQueue = [];
+    activeSpeechId = speechId;
+    if (currentAudio) {
+      try { currentAudio.pause(); } catch (err) {}
+      currentAudio = null;
+    }
+    if (currentAudioUrl) {
+      URL.revokeObjectURL(currentAudioUrl);
+      currentAudioUrl = null;
+    }
+    if (currentUtterance && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+      currentUtterance = null;
+    }
+    if (!text || muted) {
+      if (isFinalChunk && onFinished) onFinished();
+      return;
+    }
+    pauseRecognitionForSpeech();
+    streamEnded = Boolean(isFinalChunk);
+    currentOnFinished = onFinished || null;
+    const cleanText = String(text).replace(/\[(?:chuckle|sigh|laugh|gasp|cough|groan|sniff|shush|clear throat)\]/gi, "").replace(/\s+/g, " ").trim();
+    audioQueue.push({ text: cleanText, lipsyncFrames, isFinal: Boolean(isFinalChunk) });
+    _playNextQueuedChunk();
+  }
+
+  function enqueueSpeechText(text, lipsyncFrames, isFinalChunk, onFinished, speechId = null) {
+    if (speechId != null && speechId !== activeSpeechId) return;
+    if (muted) {
+      if (isFinalChunk && onFinished) onFinished();
+      return;
+    }
+    if (onFinished) currentOnFinished = onFinished;
+    if (isFinalChunk) streamEnded = true;
+    const cleanText = String(text || "").replace(/\[(?:chuckle|sigh|laugh|gasp|cough|groan|sniff|shush|clear throat)\]/gi, "").replace(/\s+/g, " ").trim();
+    audioQueue.push({ text: cleanText, lipsyncFrames, isFinal: Boolean(isFinalChunk) });
     _playNextQueuedChunk();
   }
 
@@ -496,12 +629,15 @@
     },
     isMuted: () => muted,
     isSpeakingNow: () => isSpeaking,
+    setAwaitingReply,
     startListening,
     stopListening,
     isListening: () => shouldListen,
     isSpeechRecognitionSupported: () => Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
     playSpeechAudio,
     enqueueSpeechChunk,
+    playSpeechText,
+    enqueueSpeechText,
     stopSpeechAudio,
     onAudioBlocked(fn) {
       audioBlockedHandler = fn;

@@ -6,10 +6,31 @@ import base64
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+
+from hugo.drive.slam import OccupancyGridSLAM
+
+_SSD_SESS = None
+
+
+def _get_ssd_session():
+    global _SSD_SESS
+    if _SSD_SESS is not None:
+        return _SSD_SESS
+    model_path = Path(__file__).resolve().parents[2] / "models" / "ssd_mobilenet_v1_12.onnx"
+    if not model_path.exists():
+        return None
+    try:
+        import onnxruntime as ort  # type: ignore
+
+        _SSD_SESS = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        return _SSD_SESS
+    except Exception:
+        return None
 
 
 class DriveMode(str, Enum):
@@ -37,11 +58,15 @@ class VisionTrackResult:
 _FACE_CASCADE: cv2.CascadeClassifier | None = None
 
 
-def _get_face_cascade() -> cv2.CascadeClassifier | None:
+def _get_face_cascade() -> Any | None:
     global _FACE_CASCADE
     if _FACE_CASCADE is None:
-        xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        cascade = cv2.CascadeClassifier(xml)
+        cls = getattr(cv2, "CascadeClassifier", None)
+        data_mod = getattr(cv2, "data", None)
+        if cls is None or data_mod is None:
+            return None
+        xml = data_mod.haarcascades + "haarcascade_frontalface_default.xml"
+        cascade = cls(xml)
         if not cascade.empty():
             _FACE_CASCADE = cascade
     return _FACE_CASCADE
@@ -63,6 +88,41 @@ def analyze_frame_for_follow_and_obstacle(frame_b64: str) -> VisionTrackResult:
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
+    # 1. Pretrained MobileNet-SSD ONNX person + obstacle detection
+    ssd = _get_ssd_session()
+    if ssd is not None:
+        try:
+            rgb_uint8 = cv2.cvtColor(cv2.resize(img, (300, 300)), cv2.COLOR_BGR2RGB)[None, ...]
+            boxes, classes, scores, num_det = ssd.run(None, {ssd.get_inputs()[0].name: rgb_uint8})
+            n_det = int(min(len(scores[0]), num_det[0]))
+            best_person = None
+            center_obstacle = False
+            for i in range(n_det):
+                sc = float(scores[0][i])
+                cls_id = int(classes[0][i])
+                if sc < 0.42:
+                    continue
+                ymin, xmin, ymax, xmax = [float(v) for v in boxes[0][i]]
+                area = max(0.0, (xmax - xmin) * (ymax - ymin))
+                cx = 0.5 * (xmin + xmax)
+                if cls_id == 1:  # COCO class 1 = person
+                    if best_person is None or area > best_person[1]:
+                        best_person = (cx, area)
+                elif 0.25 <= cx <= 0.75 and area >= 0.14:
+                    center_obstacle = True
+            if best_person is not None:
+                dx = (best_person[0] - 0.5) * 2.0
+                return VisionTrackResult(
+                    person_detected=True,
+                    person_dx=round(max(-1.0, min(1.0, dx)), 3),
+                    person_area=round(best_person[1], 4),
+                    cam_obstacle_center=center_obstacle,
+                )
+            if center_obstacle:
+                return VisionTrackResult(cam_obstacle_center=True)
+        except Exception:
+            pass
+
     # Check center region edge density as a lightweight camera obstacle/wall hint
     ch0, ch1 = int(h * 0.3), int(h * 0.75)
     cw0, cw1 = int(w * 0.3), int(w * 0.7)
@@ -77,7 +137,6 @@ def analyze_frame_for_follow_and_obstacle(frame_b64: str) -> VisionTrackResult:
     if cascade is not None:
         faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
         if len(faces) > 0:
-            # Largest detected person/face
             x, y, fw, fh = max(faces, key=lambda r: int(r[2]) * int(r[3]))
             cx = x + fw * 0.5
             dx = (cx - (w * 0.5)) / max(1.0, w * 0.5)
@@ -86,8 +145,30 @@ def analyze_frame_for_follow_and_obstacle(frame_b64: str) -> VisionTrackResult:
                 person_detected=True,
                 person_dx=round(max(-1.0, min(1.0, dx)), 3),
                 person_area=round(area, 4),
-                cam_obstacle_center=False,  # Person is in front, not a dead wall
+                cam_obstacle_center=False,
             )
+
+    # Always-available OpenCV fallback: YCrCb skin/person contour tracker for Follow-Me
+    try:
+        ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        mask = cv2.inRange(ycrcb, np.array([0, 133, 77], dtype=np.uint8), np.array([255, 173, 127], dtype=np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            c_area = float(cv2.contourArea(largest))
+            frame_area = float(max(1, w * h))
+            if c_area / frame_area >= 0.015:
+                x, y, fw, fh = cv2.boundingRect(largest)
+                cx = x + fw * 0.5
+                dx = (cx - (w * 0.5)) / max(1.0, w * 0.5)
+                return VisionTrackResult(
+                    person_detected=True,
+                    person_dx=round(max(-1.0, min(1.0, dx)), 3),
+                    person_area=round(c_area / frame_area, 4),
+                    cam_obstacle_center=False,
+                )
+    except Exception:
+        pass
 
     return VisionTrackResult(cam_obstacle_center=cam_obstacle)
 
@@ -105,6 +186,7 @@ class DriveController:
         self.last_vision_ts: float = 0.0
         self.last_sensor_ts: float = 0.0
         self.last_command: DriveCommand = DriveCommand(cmd="STOP", speed=0, reason="init")
+        self.slam: OccupancyGridSLAM = OccupancyGridSLAM()
 
     def set_mode(self, mode: str) -> DriveMode:
         normalized = mode.strip().upper()
@@ -184,6 +266,13 @@ class DriveController:
             cmd = DriveCommand("STOP", 0, "unknown_mode")
 
         self.last_command = cmd
+        self.slam.step(
+            cmd=cmd.cmd,
+            speed=cmd.speed,
+            left_cm=self.left_cm,
+            right_cm=self.right_cm,
+            cam_obstacle_center=self.vision.cam_obstacle_center,
+        )
         return cmd
 
     def snapshot(self) -> dict[str, Any]:
@@ -199,4 +288,5 @@ class DriveController:
             "person_dx": self.vision.person_dx,
             "person_area": self.vision.person_area,
             "cam_obstacle_center": self.vision.cam_obstacle_center,
+            "slam": self.slam.snapshot(),
         }

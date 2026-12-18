@@ -13,6 +13,12 @@
       <button type="button" class="btn-sky" id="btn-banner-audio">Tap anywhere to start Hugo Live</button>
     </div>
 
+    <!-- Compact Animated FUI Voice Pill (Top-Right Corner) -->
+    <button type="button" id="mic-pill" class="mic-pill listening" title="Toggle Live Voice">
+      <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span id="mic-pill-label">LISTENING</span>
+    </button>
+
     <!-- Conditional Floating Overlays (Blank black screen until Hugo triggers them) -->
     <main class="overlay-stack">
       <!-- Onboarding (Only when Hugo asks "Who are you?" — voice-only, no typing) -->
@@ -29,15 +35,7 @@
         </div>
         <div class="hud-grid">
           <div class="hud-reticle">
-            <svg viewBox="0 0 120 120" class="hud-svg" aria-hidden="true">
-              <circle cx="60" cy="60" r="52" fill="none" stroke="rgba(56,189,248,0.3)" stroke-width="1.5" stroke-dasharray="6 4"/>
-              <circle cx="60" cy="60" r="36" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
-              <line x1="60" y1="4" x2="60" y2="24" stroke="#38bdf8" stroke-width="1.5"/>
-              <line x1="60" y1="96" x2="60" y2="116" stroke="#38bdf8" stroke-width="1.5"/>
-              <line x1="4" y1="60" x2="24" y2="60" stroke="#38bdf8" stroke-width="1.5"/>
-              <line x1="96" y1="60" x2="116" y2="60" stroke="#38bdf8" stroke-width="1.5"/>
-              <path d="M60 28 C66 28 70 33 70 39 C70 44 66 48 63 50 L68 72 L64 72 L62 88 L58 88 L56 72 L52 72 L57 50 C54 48 50 44 50 39 C50 33 54 28 60 28 Z" fill="rgba(56,189,248,0.22)" stroke="#7dd3fc" stroke-width="1.2"/>
-            </svg>
+            <canvas id="biometric-canvas" width="136" height="164" class="hud-bio-canvas"></canvas>
           </div>
           <div class="hud-metrics">
             <div class="hud-stat"><span>ROOM TEMP</span><strong id="hud-temp">-- °C</strong></div>
@@ -47,7 +45,14 @@
           </div>
         </div>
         <canvas id="hud-trend" width="560" height="72" class="hud-trend"></canvas>
+        <div class="hud-safety" id="hud-safety" data-level="SAFE">SAFE / GOOD</div>
         <p class="hud-symptoms" id="hud-symptoms"></p>
+      </section>
+
+      <section class="card hidden" id="search-links-card">
+        <div class="card-head"><h2>DOCTOR SEARCH RESULTS</h2></div>
+        <ul id="search-links-list" class="steps-list"></ul>
+        <p class="muted">Opening the first provider page when Hugo finishes speaking. Provider links are listed here too; Hugo does not book appointments.</p>
       </section>
 
       <!-- Conditional Guided Care / Training Steps Card -->
@@ -98,6 +103,7 @@
             <button type="button" data-score="5" class="active">5</button>
           </div>
         </div>
+        <p class="muted" style="margin-top:8px;font-size:0.72rem;">Informational wellness guidance only — consult a doctor for medical diagnosis.</p>
       </section>
 
       <!-- Exit Gate (Only shown during an active session) -->
@@ -120,6 +126,7 @@
   </div>
 
   <script src="/static/orb.js"></script>
+  <script src="/static/biometric_rig.js"></script>
   <script src="/static/media.js"></script>
   <script src="/static/app.js"></script>
 </body>

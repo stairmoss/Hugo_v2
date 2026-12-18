@@ -40,7 +40,7 @@ class WebSurfer:
         self._search_model = search_model
         self._timeout = timeout_seconds
 
-    async def surf(self, user_utterance: str) -> str:
+    async def surf(self, user_utterance: str, *, doctor_search: bool = False) -> str:
         """Query Hack Club AI for live web search results and return a concise summary."""
         import httpx
 
@@ -50,15 +50,23 @@ class WebSurfer:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
+        system_prompt = (
+            "You are a factual web search assistant. Return a concise, accurate summary of current information."
+        )
+        if doctor_search:
+            system_prompt = (
+                "Find current doctors, clinics, and primary-care providers for the requested area. "
+                "Return up to five real provider names, addresses, specialties, and official provider "
+                "or appointment pages when verified. Never invent listings, URLs, hours, or availability. "
+                "State clearly when details could not be verified. Do not book, call, message, or submit forms."
+            )
+
         payload = {
             "model": self._search_model,
             "messages": [
                 {
                     "role": "system",
-                    "content": (
-                        "You are a factual web search assistant. Return a concise, "
-                        "accurate summary of current information for the user's query."
-                    ),
+                    "content": system_prompt,
                 },
                 {"role": "user", "content": query},
             ],
@@ -70,12 +78,42 @@ class WebSurfer:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 body = resp.json()
-            return (
+            text = (
                 body.get("choices", [{}])[0]
                 .get("message", {})
                 .get("content", "")
                 .strip()
             )
+            citations = body.get("citations", [])
+            if isinstance(citations, list):
+                sources = [str(url).strip() for url in citations if str(url).strip().startswith("https://")]
+                if sources:
+                    text = f"{text}\n\nSources:\n" + "\n".join(dict.fromkeys(sources))
+            if text:
+                return text
         except Exception as exc:
             logger.warning("Web surfing lookup failed for %r: %s", query, exc)
+
+        if doctor_search:
             return ""
+
+        # Fallback: live Google News RSS headlines so "today's news" always works
+        try:
+            import urllib.parse
+            import xml.etree.ElementTree as ET
+
+            rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(rss_url)
+                if r.status_code == 200:
+                    root = ET.fromstring(r.text)
+                    titles = [
+                        item.findtext("title", "").strip()
+                        for item in root.findall(".//item")[:4]
+                        if item.findtext("title")
+                    ]
+                    if titles:
+                        return "Latest headlines: " + " | ".join(titles)
+        except Exception as exc:
+            logger.warning("RSS fallback failed for %r: %s", query, exc)
+        return ""
